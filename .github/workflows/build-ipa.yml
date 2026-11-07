@@ -80,7 +80,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -n "$NX_PROD_KEYS_B64" ]]; then
-            printf '%s' "$NX_PROD_KEYS_B64" | base64 --decode > "$RUNNER_TEMP/prod.keys"
+            .venv/bin/python -c 'import base64, os, pathlib; pathlib.Path(os.environ["RUNNER_TEMP"], "prod.keys").write_bytes(base64.b64decode(os.environ["NX_PROD_KEYS_B64"], validate=True))'
             test -s "$RUNNER_TEMP/prod.keys"
             echo "NX_KEYS_PATH=$RUNNER_TEMP/prod.keys" >> "$GITHUB_ENV"
             echo "Private key file decoded on the runner."
