@@ -1,0 +1,110 @@
+name: Build nxnative IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nxnative-ipa-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Xcode 27 image is Apple Silicon and includes the Xcode 27 toolchain.
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    steps:
+      - name: Check required secret
+        shell: bash
+        env:
+          NX_GAME_URL: ${{ secrets.NX_GAME_URL }}
+        run: |
+          if [[ -z "$NX_GAME_URL" ]]; then
+            echo "::error::Add the NX_GAME_URL repository Actions secret first. It must be a direct-download URL for a ZIP containing one game's dump files."
+            exit 1
+          fi
+
+      - name: Check Xcode and install Metal toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain
+          echo "Available disk space:"
+          df -h "$RUNNER_TEMP"
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install xcodegen zstd glslang python@3.14
+          if ! command -v dotnet >/dev/null 2>&1; then
+            brew install --cask dotnet-sdk
+          fi
+          dotnet --version
+
+          PYTHON="/opt/homebrew/opt/python@3.14/bin/python3.14"
+          "$PYTHON" -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic
+
+      - name: Download game archive
+        shell: bash
+        env:
+          NX_GAME_URL: ${{ secrets.NX_GAME_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nxnative-game"
+          # The URL is stored as a repository secret; do not print it.
+          curl --fail --location --silent --show-error --retry 3 \
+            "$NX_GAME_URL" --output "$RUNNER_TEMP/nxnative-game.zip"
+          unzip -q "$RUNNER_TEMP/nxnative-game.zip" -d "$RUNNER_TEMP/nxnative-game"
+
+          GAME_DIR="$RUNNER_TEMP/nxnative-game"
+          shopt -s dotglob nullglob
+          entries=("$GAME_DIR"/*)
+          if [[ ${#entries[@]} -eq 1 && -d "${entries[0]}" ]]; then
+            GAME_DIR="${entries[0]}"
+          fi
+          echo "NX_GAME_DIR=$GAME_DIR" >> "$GITHUB_ENV"
+          echo "Downloaded and unpacked the game archive."
+          df -h "$RUNNER_TEMP"
+
+      - name: Write prod.keys (optional)
+        shell: bash
+        env:
+          NX_PROD_KEYS_B64: ${{ secrets.NX_PROD_KEYS_B64 }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$NX_PROD_KEYS_B64" ]]; then
+            printf '%s' "$NX_PROD_KEYS_B64" | base64 --decode > "$RUNNER_TEMP/prod.keys"
+            test -s "$RUNNER_TEMP/prod.keys"
+            echo "NX_KEYS_PATH=$RUNNER_TEMP/prod.keys" >> "$GITHUB_ENV"
+            echo "Private key file decoded on the runner."
+          else
+            echo "NX_KEYS_PATH=" >> "$GITHUB_ENV"
+            echo "No prod.keys secret supplied; this is valid for a NUP or decrypted game dump."
+          fi
+
+      - name: Build unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=("$NX_GAME_DIR" -o "$RUNNER_TEMP/nxnative.ipa" --no-keep-extracted)
+          if [[ -n "${NX_KEYS_PATH:-}" ]]; then
+            args+=(-k "$NX_KEYS_PATH")
+          fi
+          .venv/bin/python scripts/build_ipa_from_nsp.py "${args[@]}"
+          test -s "$RUNNER_TEMP/nxnative.ipa"
+          ls -lh "$RUNNER_TEMP/nxnative.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nxnative-unsigned-ipa
+          path: ${{ runner.temp }}/nxnative.ipa
+          if-no-files-found: error
+          retention-days: 3
