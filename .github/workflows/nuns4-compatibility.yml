@@ -1,0 +1,20 @@
+name: NUNS4 compatibility checks
+on:
+  pull_request:
+    branches: [nuns4]
+  push:
+    branches: [nuns4, feat/nuns4-builder]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test IPA wrapper
+        run: python3 dm/tools/tests/test_nuns4_builder.py
+      - name: Test standalone BC decoder
+        run: |
+          cc -std=c11 -O2 dm/gfx/tex/nvn_bcdec.c dm/gfx/tex/tests/t_nuns4_bcdec.c -o /tmp/t_nuns4_bcdec
+          /tmp/t_nuns4_bcdec
