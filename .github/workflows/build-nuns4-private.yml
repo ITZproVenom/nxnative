@@ -1,0 +1,111 @@
+name: Build NUNS4 private IPA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nuns4-private-build
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a private build repository
+        env:
+          IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$IS_PRIVATE" != "true" ]; then
+            echo "::error::Use a private copy of this repository for game-containing IPA artifacts."
+            exit 1
+          fi
+  build:
+    needs: preflight
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check build inputs
+        env:
+          GAME_URL: ${{ secrets.NX_GAME_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GAME_URL" ]; then
+            echo "::error::Set NX_GAME_URL to a private direct-download HTTPS ZIP of your owned Storm 4 base + 1.1.0 update or decrypted dump."
+            exit 1
+          fi
+      - name: Select tested toolchain
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          if [ -d /Applications/Xcode-27.2.app ]; then
+            sudo xcode-select -s /Applications/Xcode-27.2.app
+          elif [ -d /Applications/Xcode_27.2.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app
+          fi
+          xcodebuild -version
+          xcodebuild -version | grep -Eq '^Xcode 27\.2($|\.)'
+          xcodebuild -downloadComponent MetalToolchain
+          df -h "$RUNNER_TEMP"
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          brew install xcodegen zstd glslang python@3.14
+          if ! command -v dotnet >/dev/null; then brew install --cask dotnet-sdk; fi
+          /opt/homebrew/opt/python@3.14/bin/python3.14 -m venv .venv
+          .venv/bin/python -m pip install lz4 'capstone>=5,<6' fonttools nsz zbic
+      - name: Download private game dump
+        env:
+          GAME_URL: ${{ secrets.NX_GAME_URL }}
+          KEYS_B64: ${{ secrets.NX_PROD_KEYS_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/nuns4-game"
+          curl --fail --location --silent --show-error --retry 3 --proto '=https' --proto-redir '=https' "$GAME_URL" -o "$RUNNER_TEMP/game.zip"
+          .venv/bin/python - <<'PY'
+          import base64, os, pathlib, shutil, stat, zipfile
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          dest = root / "nuns4-game"
+          with zipfile.ZipFile(root / "game.zip") as z:
+              for item in z.infolist():
+                  name = pathlib.PurePosixPath(item.filename)
+                  if name.is_absolute() or ".." in name.parts or stat.S_ISLNK(item.external_attr >> 16):
+                      raise SystemExit("Unsafe archive entry")
+              unpacked = sum(i.file_size for i in z.infolist())
+              if shutil.disk_usage(root).free < 2 * unpacked + 10 * 1024**3:
+                  raise SystemExit("Insufficient build disk space; use a larger private runner")
+              z.extractall(dest)
+          (root / "game.zip").unlink()
+          entries = [p for p in dest.iterdir() if p.name != "__MACOSX"]
+          if len(entries) == 1 and entries[0].is_dir():
+              dest = entries[0]
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              if "\n" in str(dest) or "\r" in str(dest):
+                  raise SystemExit("Invalid directory name")
+              f.write(f"NX_GAME_DIR={dest}\n")
+          keys = os.environ.get("KEYS_B64", "")
+          if keys:
+              (root / "prod.keys").write_bytes(base64.b64decode(keys, validate=True))
+          PY
+      - name: Build unsigned IPA
+        run: |
+          set -euo pipefail
+          args=("$NX_GAME_DIR" --out "$RUNNER_TEMP/nxnative-NUNS4.ipa")
+          if [ -s "$RUNNER_TEMP/prod.keys" ]; then args+=(--keys "$RUNNER_TEMP/prod.keys"); fi
+          .venv/bin/python scripts/build_nuns4.py "${args[@]}"
+          test -s "$RUNNER_TEMP/nxnative-NUNS4.ipa"
+          cd "$RUNNER_TEMP"
+          shasum -a 256 nxnative-NUNS4.ipa > nxnative-NUNS4.ipa.sha256
+      - name: Upload private IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nxnative-NUNS4-unsigned
+          path: |
+            ${{ runner.temp }}/nxnative-NUNS4.ipa
+            ${{ runner.temp }}/nxnative-NUNS4.ipa.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - name: Remove private inputs
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/nuns4-game" "$RUNNER_TEMP/game.zip" "$RUNNER_TEMP/prod.keys"
